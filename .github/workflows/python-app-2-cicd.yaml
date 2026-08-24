@@ -1,0 +1,86 @@
+name: python-app-2-cicd
+
+on:
+  push:
+    paths:
+      - src/**
+    branches:
+      - main
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    outputs:
+      commit_id: ${{ env.COMMIT_ID }}
+    steps:
+      -
+        name: Login to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      -
+        name: Set short git commit SHA
+        shell: bash
+        run: |
+          echo "COMMIT_ID=${GITHUB_SHA::6}" >> "$GITHUB_ENV"
+      -
+        name: Build and push
+        uses: docker/build-push-action@v7
+        with:
+          push: true
+          tags: andyburgin/python-app-2:${{ env.COMMIT_ID }}
+  cd:
+    runs-on: self-hosted
+    needs: ci
+    steps:
+      -
+        name: checkout repo
+        uses: actions/checkout@v3
+      -
+        name: Modify Values file
+        shell: bash
+        run: |
+          echo ${{ needs.ci.outputs.commit_id }}
+          curl -skSL -o /tmp/yq https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64
+          chmod a+x /tmp/yq
+          /tmp/yq -i '.image.tag = "${{ needs.ci.outputs.commit_id }}"' charts/python-app-2/values-dev.yaml  
+      -
+        name: Commit Changes
+        uses: EndBug/add-and-commit@v9
+        with:
+          message: "update values.yaml with commit ${{ needs.ci.outputs.commit_id }}"
+      -
+        name: install argocd cli
+        shell: bash
+        run: |
+          curl -skSL -o argocd https://argocd-server.argocd/download/argocd-linux-amd64
+          chmod a+x argocd
+          sudo mv ./argocd /usr/local/bin/argocd
+      -
+        name: Add Argocd repo, app and sync
+        shell: bash
+        run: |
+          argocd login argocd-server.argocd --insecure --grpc-web --username ${{ secrets.ARGOCD_USERNAME }} --password ${{ secrets.ARGOCD_PASSWORD}}
+          
+          # add repo to argo if not present
+          argocd repo list \
+          | grep -q 'https://github.com/andyburgin-org/python-app-2.git' \
+          || argocd repo add https://github.com/andyburgin-org/python-app-2.git
+
+          # create app if not present
+          argocd app get python-app-2 \
+          || argocd app create python-app-2 \
+            --repo https://github.com/andyburgin-org/python-app-2.git \
+            --path charts/python-app-2 \
+            --dest-namespace dev \
+            --dest-server https://kubernetes.default.svc \
+            --values values-dev.yaml \
+            --revision main \
+            --sync-policy manual \
+            --sync-option CreateNamespace=true \
+
+          argocd app sync python-app-2
+
+          argocd app wait python-app-2 --timeout 180
+
